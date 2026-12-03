@@ -1,0 +1,335 @@
+// Sunny Plaza — boot, the fixed-step loop, and the screens.
+// The loop runs the sim at 60 ticks a second, drains the player's
+// clicks and keys, paints the frame, and keeps a plain-text status
+// line fresh for screen readers (and for the play-test to read).
+
+import { VIEW_W, VIEW_H, TICK, DAY_LEN, FINAL_DAY, TARGET_CASH, TRENDS, shopDef } from './config.js';
+import {
+  createWorld, startGame, stepWorld, tryBuild, tryHire, tryUpgrade,
+  continueDay, restartWorld, shopById, plotIndexAt, stateHash, shopPrice,
+} from './world.js';
+import { draw } from './render.js';
+import { sfx } from './audio.js';
+import { bindInput } from './input.js';
+import { applyShot, runManager } from './shots.js';
+
+const params = new URLSearchParams(location.search);
+const seed = Number(params.get('seed') || '1') || 1;
+const shotName = params.get('shot') || '';
+const selftest = params.get('selftest') === '1';
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const testEl = document.getElementById('selftest');
+
+const world = createWorld(seed);
+const input = bindInput(canvas);
+
+// What the play-test and the screenshot tool read.
+window.__sunny = { world, runManager, applyShot, stateHash };
+
+if (shotName) applyShot(world, shotName);
+
+function playEventSounds() {
+  for (const ev of world.events) {
+    if (ev.type === 'pay') sfx.coin();
+    else if (ev.type === 'place') sfx.place();
+    else if (ev.type === 'open') sfx.open();
+    else if (ev.type === 'angry') sfx.angry();
+    else if (ev.type === 'dawn') sfx.dawn();
+  }
+  world.events.length = 0;
+}
+
+function refreshStatus() {
+  const w = world;
+  const sel = w.selection
+    ? w.selection.kind === 'shop'
+      ? `selected ${shopById(w, w.selection.id)?.name || ''}`
+      : `selected ${w.selection.kind}`
+    : 'nothing selected';
+  statusEl.textContent =
+    `Sunny Plaza — Cash $${Math.round(w.cash)} · Day ${w.day}/${FINAL_DAY} · ` +
+    `Goal $${TARGET_CASH} · ${w.trend.text} · speed ${w.speed}x · ` +
+    `${w.shops.length} shops · ${w.crew.length} staff · served ${w.today.served} · ` +
+    `screen ${w.screen}${w.paused ? ' · paused' : ''} · ${sel}`;
+}
+
+function hitMenuRow(x, y) {
+  const ui = world._ui || {};
+  if (!world.menuOpen || !ui.menuRows) return null;
+  for (const row of ui.menuRows) {
+    if (x >= row.x && x < row.x + row.w && y >= row.y && y < row.y + row.h) return row.kind;
+  }
+  if (ui.hireRow) {
+    const r = ui.hireRow;
+    if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return 'hire';
+  }
+  return null;
+}
+
+function handleClick(x, y) {
+  const w = world;
+  sfx.unlock();
+  if (w.screen === 'title') {
+    startGame(w);
+    return;
+  }
+  if (w.screen === 'report') {
+    const btn = (w._ui || {}).continueBtn;
+    if (btn && x >= btn.x && x < btn.x + btn.w && y >= btn.y && y < btn.y + btn.h) {
+      continueDay(w);
+    }
+    return;
+  }
+  if (w.screen === 'end' || w.screen !== 'play') return;
+
+  const menuHit = hitMenuRow(x, y);
+  if (menuHit) {
+    if (menuHit === 'hire') tryHire(w);
+    else w.armed = menuHit;
+    return;
+  }
+  const plotIdx = plotIndexAt(w, x, y);
+  if (plotIdx >= 0) {
+    const plot = w.plots[plotIdx];
+    if (w.armed) {
+      tryBuild(w, w.armed, plotIdx);
+    } else if (plot.shop) {
+      w.selection = { kind: 'shop', id: plot.shop };
+    } else {
+      w.selection = null;
+    }
+    return;
+  }
+  // A shopper near the click gets inspected.
+  let best = null;
+  let bestD = 18;
+  for (const v of w.visitors) {
+    const d = Math.hypot(v.x - x, v.y - y);
+    if (d < bestD) {
+      bestD = d;
+      best = v;
+    }
+  }
+  if (best) {
+    w.selection = { kind: 'visitor', id: best.id };
+    return;
+  }
+  for (const c of w.crew) {
+    if (Math.hypot(c.x - x, c.y - y) < 16) {
+      w.selection = { kind: 'crew', id: c.id };
+      return;
+    }
+  }
+  w.selection = null;
+}
+
+function handleKey(action) {
+  const w = world;
+  if (action === 'toggle-mute') {
+    sfx.setMuted(!sfx.isMuted());
+    return;
+  }
+  if (action === 'hire') {
+    if (w.screen === 'end') {
+      restartWorld(w);
+      sfx.win();
+    } else if (w.screen === 'play') {
+      tryHire(w);
+    }
+    return;
+  }
+  if (w.screen !== 'play') return;
+  switch (action) {
+    case 'arm-snack': w.armed = 'snack'; break;
+    case 'arm-coffee': w.armed = 'coffee'; break;
+    case 'arm-toy': w.armed = 'toy'; break;
+    case 'arm-arcade': w.armed = 'arcade'; break;
+    case 'arm-cinema': w.armed = 'cinema'; break;
+    case 'toggle-menu': w.menuOpen = !w.menuOpen; break;
+    case 'toggle-pause': w.paused = !w.paused; break;
+    case 'speed-up': w.speed = Math.min(3, w.speed + 1); break;
+    case 'speed-down': w.speed = Math.max(1, w.speed - 1); break;
+    case 'upgrade':
+      if (w.selection && w.selection.kind === 'shop') tryUpgrade(w, w.selection.id);
+      break;
+    case 'cancel':
+      w.armed = null;
+      w.selection = null;
+      break;
+    default:
+      break;
+  }
+}
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - frame.last) / 1000 || 0);
+  frame.last = now;
+  frame.acc += dt;
+  while (frame.acc >= TICK) {
+    stepWorld(world, TICK);
+    frame.acc -= TICK;
+  }
+  for (const click of input.drainClicks()) handleClick(click.x, click.y);
+  for (const key of input.drainKeys()) handleKey(key);
+  playEventSounds();
+  draw(ctx, world);
+  refreshStatus();
+  requestAnimationFrame(frame);
+}
+frame.last = 0;
+frame.acc = 0;
+
+// --- self-test (?selftest=1) --------------------------------------------
+// Twelve checks that run the sim headless and print PASS/FAIL lines
+// into the page and the console. No canvas, no waiting: ten game
+// days step through in a blink.
+
+function stepFor(w, seconds) {
+  const n = Math.ceil(seconds / TICK);
+  for (let i = 0; i < n; i++) stepWorld(w, TICK);
+}
+
+function stepUntil(w, pred, maxSeconds = 120) {
+  const n = Math.ceil(maxSeconds / TICK);
+  for (let i = 0; i < n; i++) {
+    if (pred(w)) return true;
+    stepWorld(w, TICK);
+  }
+  return pred(w);
+}
+
+const TESTS = [
+  ['fresh state', () => {
+    const w = createWorld(1);
+    return w.cash === 1000 && w.shops.length === 1 && w.shops[0].kind === 'snack'
+      && w.shops[0].open && w.crew.length === 1 && w.day === 1 && w.screen === 'title';
+  }],
+  ['visitors pay', () => {
+    const w = createWorld(1);
+    startGame(w);
+    stepFor(w, 25);
+    return w.today.served >= 1 && w.cash === 1000 + w.today.income && w.cash > 1000;
+  }],
+  ['build pays and opens', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const shop = tryBuild(w, 'coffee', 1);
+    if (!shop || w.cash !== 750) return false;
+    stepFor(w, 5);
+    return shop.open === true;
+  }],
+  ['upgrade raises price', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const snack = w.shops[0];
+    if (shopPrice(w, snack) !== 10) return false;
+    if (!tryUpgrade(w, snack.id)) return false;
+    return w.cash === 940 && shopPrice(w, snack) === 15 && snack.level === 2;
+  }],
+  ['hire', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const m = tryHire(w);
+    return !!m && w.cash === 950 && w.crew.length === 2;
+  }],
+  ['day report balances', () => {
+    const w = createWorld(1);
+    startGame(w);
+    // Step to the tick that crosses dawn, remembering the books.
+    let before = null;
+    for (let i = 0; i < Math.ceil(60 / TICK); i++) {
+      if (w.screen === 'report') break;
+      if (w.clock + TICK >= DAY_LEN && w.screen === 'play') {
+        before = { cash: w.cash, income: w.today.income };
+      }
+      stepWorld(w, TICK);
+    }
+    if (!before || !w.report) return false;
+    const r = w.report;
+    return r.cash === before.cash + (r.income - before.income) - r.upkeep - r.wages
+      && r.profit === r.income - r.upkeep - r.wages;
+  }],
+  ['trend valid', () => {
+    const w = createWorld(7);
+    const ok = (t) => TRENDS.some((tr) => tr.id === t.id);
+    if (!ok(w.trend)) return false;
+    startGame(w);
+    stepUntil(w, (o) => o.screen === 'report');
+    return ok(w.trend);
+  }],
+  ['impatient visitor leaves angry', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const shop = w.shops[0];
+    shop.serving = 999999;
+    shop.serveLeft = 100;
+    const v = {
+      id: 999, name: 'Test', x: 100, y: 200, shopId: shop.id,
+      mode: 'queue', waitT: 99, arrivedAt: 0, pay: 10, happy: null,
+    };
+    w.visitors.push(v);
+    stepFor(w, 0.5);
+    return w.today.walked >= 1 && v.mode === 'exit' && v.happy === false;
+  }],
+  ['determinism', () => {
+    const a = createWorld(5);
+    const b = createWorld(5);
+    startGame(a);
+    startGame(b);
+    stepFor(a, 30);
+    stepFor(b, 30);
+    return stateHash(a) === stateHash(b);
+  }],
+  ['manager wins', () => {
+    const r = runManager(1);
+    return r.won === true && r.cash >= TARGET_CASH;
+  }],
+  ['bankruptcy', () => {
+    const w = createWorld(1);
+    startGame(w);
+    w.cash = 5;
+    w.spawnIn = 1e9; // no shoppers, no income: the dawn books kill it
+    stepUntil(w, (o) => o.screen === 'end', 60);
+    return !!w.result && w.result.won === false && w.result.why === 'bankrupt';
+  }],
+  ['no NaN', () => {
+    const w = createWorld(3);
+    startGame(w);
+    stepFor(w, 95);
+    const nums = [w.cash, w.clock, ...w.visitors.flatMap((v) => [v.x, v.y]), ...w.crew.flatMap((c) => [c.x, c.y])];
+    return nums.every((n) => Number.isFinite(n));
+  }],
+];
+
+function runSelfTest() {
+  const lines = [];
+  let pass = 0;
+  for (const [name, fn] of TESTS) {
+    let ok = false;
+    let note = '';
+    try {
+      ok = fn() === true;
+    } catch (err) {
+      note = ` (${err.message})`;
+    }
+    if (ok) pass++;
+    lines.push(`${ok ? 'PASS' : 'FAIL'} ${name}${note}`);
+  }
+  const mgr = runManager(1);
+  lines.push(`manager: ${mgr.won ? 'WINS' : 'loses'} with $${mgr.cash} (goal $${TARGET_CASH})`);
+  lines.push(`SELFTEST ${pass}/${TESTS.length}`);
+  const out = lines.join('\n');
+  console.log(out);
+  if (testEl) testEl.textContent = out;
+  document.title = `SELFTEST ${pass}/${TESTS.length}`;
+  return { pass, total: TESTS.length, manager: mgr };
+}
+
+if (selftest) {
+  runSelfTest();
+} else {
+  requestAnimationFrame(frame);
+}
