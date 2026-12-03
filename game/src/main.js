@@ -3,10 +3,10 @@
 // clicks and keys, paints the frame, and keeps a plain-text status
 // line fresh for screen readers (and for the play-test to read).
 
-import { VIEW_W, VIEW_H, TICK, DAY_LEN, FINAL_DAY, TARGET_CASH, TRENDS, shopDef } from './config.js';
+import { VIEW_W, VIEW_H, TICK, DAY_LEN, FINAL_DAY, TARGET_CASH, TRENDS, EVENTS, shopDef, phaseAt } from './config.js';
 import {
   createWorld, startGame, stepWorld, tryBuild, tryHire, tryUpgrade,
-  continueDay, restartWorld, shopById, plotIndexAt, stateHash, shopPrice,
+  continueDay, restartWorld, shopById, plotIndexAt, stateHash, shopPrice, endDay,
 } from './world.js';
 import { draw } from './render.js';
 import { sfx } from './audio.js';
@@ -51,7 +51,7 @@ function refreshStatus() {
     : 'nothing selected';
   statusEl.textContent =
     `Sunny Plaza — Cash $${Math.round(w.cash)} · Day ${w.day}/${FINAL_DAY} · ` +
-    `Goal $${TARGET_CASH} · ${w.trend.text} · speed ${w.speed}x · ` +
+    `Goal $${TARGET_CASH} · ${w.trend.text}${w.event && w.event.short ? ` · ${w.event.short}` : ''} · speed ${w.speed}x · ` +
     `${w.shops.length} shops · ${w.crew.length} staff · served ${w.today.served} · ` +
     `screen ${w.screen}${w.paused ? ' · paused' : ''} · ${sel}`;
 }
@@ -85,6 +85,11 @@ function handleClick(x, y) {
   }
   if (w.screen === 'end' || w.screen !== 'play') return;
 
+  const endBtn = (w._ui || {}).endDayBtn;
+  if (endBtn && x >= endBtn.x && x < endBtn.x + endBtn.w && y >= endBtn.y && y < endBtn.y + endBtn.h) {
+    endDay(w);
+    return;
+  }
   const menuHit = hitMenuRow(x, y);
   if (menuHit) {
     if (menuHit === 'hire') tryHire(w);
@@ -183,7 +188,7 @@ frame.last = 0;
 frame.acc = 0;
 
 // --- self-test (?selftest=1) --------------------------------------------
-// Twelve checks that run the sim headless and print PASS/FAIL lines
+// Seventeen checks that run the sim headless and print PASS/FAIL lines
 // into the page and the console. No canvas, no waiting: ten game
 // days step through in a blink.
 
@@ -301,6 +306,64 @@ const TESTS = [
     stepFor(w, 95);
     const nums = [w.cash, w.clock, ...w.visitors.flatMap((v) => [v.x, v.y]), ...w.crew.flatMap((c) => [c.x, c.y])];
     return nums.every((n) => Number.isFinite(n));
+  }],
+  ['combo bonus raises price', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const coffee = tryBuild(w, 'coffee', 1);
+    const toy = tryBuild(w, 'toy', 2);
+    if (!coffee || !toy) return false;
+    stepFor(w, 5);
+    // Neighbours on the same row: the toy's $30 base is worth ≥$33.
+    return coffee.open && toy.open && shopPrice(w, toy) >= 33;
+  }],
+  ['event bonus pays extra', () => {
+    const w = createWorld(1);
+    startGame(w);
+    w.event = EVENTS.find((e) => e.id === 'toy-craze');
+    const toy = tryBuild(w, 'toy', 8); // far corner, no combo neighbour
+    if (!toy) return false;
+    stepFor(w, 5);
+    return shopPrice(w, toy) === 38;
+  }],
+  ['reputation moves with service', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const shop = w.shops[0];
+    shop.serving = 999999;
+    shop.serveLeft = 100;
+    const v = {
+      id: 999, name: 'Test', x: 100, y: 200, shopId: shop.id,
+      mode: 'queue', waitT: 99, arrivedAt: 0, pay: 10, happy: null,
+    };
+    w.visitors.push(v);
+    stepFor(w, 0.5);
+    if (!(w.today.walked >= 1 && shop.rep < 3)) return false;
+    // And a served shopper lifts it back up.
+    shop.serving = null;
+    shop.serveLeft = 0;
+    stepUntil(w, (o) => o.today.served >= 1, 60);
+    return shop.rep > 2.8;
+  }],
+  ['phases shift the crowd', () => {
+    return phaseAt(0).id === 'morning' && phaseAt(25).mult === 1.3
+      && phaseAt(40).mult === 0.6 && phaseAt(40).mult < phaseAt(25).mult;
+  }],
+  ['upgrade to level 3', () => {
+    const w = createWorld(1);
+    startGame(w);
+    w.event = EVENTS[0]; // no event: the price must be exactly level math
+    const snack = w.shops[0];
+    if (!tryUpgrade(w, snack.id) || !tryUpgrade(w, snack.id)) return false;
+    if (snack.level !== 3 || shopPrice(w, snack) !== 20) return false;
+    return tryUpgrade(w, snack.id) === false; // max level, no fourth
+  }],
+  ['end day skips to dawn', () => {
+    const w = createWorld(1);
+    startGame(w);
+    if (!endDay(w)) return false;
+    stepFor(w, 0.5);
+    return w.screen === 'report' && !!w.report;
   }],
 ];
 

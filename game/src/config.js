@@ -46,7 +46,45 @@ export const PANEL_ROW_H = 44;
 export const PANEL_ROW_GAP = 4;
 export const PANEL_ROWS_TOP = 76;
 
-// One trend per day, drawn from the seeded dice.
+// One day runs Morning → Afternoon → Evening → Night; each phase
+// changes how many shoppers wander in (evening rush, quiet night)
+// and tints the plaza. Phases average out to ~1.0 over a full day.
+export const PHASES = [
+  { id: 'morning', text: 'Morning', mark: '☀', mult: 1.0 },
+  { id: 'afternoon', text: 'Afternoon', mark: '🌤', mult: 1.1 },
+  { id: 'evening', text: 'Evening rush', mark: '🌇', mult: 1.3 },
+  { id: 'night', text: 'Night', mark: '🌙', mult: 0.6 },
+];
+
+export function phaseAt(clock) {
+  const i = Math.min(PHASES.length - 1, Math.floor((clock / DAY_LEN) * PHASES.length));
+  return PHASES[i];
+}
+
+// One demand event per day, drawn from the seeded dice. A price
+// event pays extra at one kind of shop; a rush event brings more
+// shoppers to every till. Shown in the HUD, the build menu and the
+// day report — never a hidden number.
+export const EVENTS = [
+  { id: 'none', text: '', short: '', mult: 1, kind: null, bonus: 0 },
+  { id: 'rush', text: 'Weekend Rush! +25% visitors', short: 'Weekend Rush!', mult: 1.25, kind: null, bonus: 0 },
+  { id: 'toy-craze', text: 'Toy Craze! Toy Shop +$8/visitor', short: 'Toy Craze!', mult: 1, kind: 'toy', bonus: 8 },
+  { id: 'coffee-morning', text: 'Coffee Morning! Coffee Cart +$5/visitor', short: 'Coffee Morning!', mult: 1, kind: 'coffee', bonus: 5 },
+  { id: 'movie-night', text: 'Movie Night! Cinema +$6/visitor', short: 'Movie Night!', mult: 1, kind: 'cinema', bonus: 6 },
+  { id: 'snack-rush', text: 'Snack Rush! Snack Stand +$4/visitor', short: 'Snack Rush!', mult: 1, kind: 'snack', bonus: 4 },
+];
+
+// Two open shops side by side feed each other: +10% on what a
+// shopper pays at either of them. The tag shows on the shop.
+export const COMBO_BONUS = 0.1;
+
+// Reputation: every shop starts at 3 stars. A served shopper adds
+// a little, a walked-away shopper costs a lot; 4+ stars pull extra
+// shoppers in, under 3 they drift away.
+export const REP_START = 3;
+export const REP_SERVED = 0.03;
+export const REP_WALKED = 0.2;
+export const REP_PULL_PER_STAR = 0.25;
 export const TRENDS = [
   { id: 'sunny', text: 'Sunny day', mult: 1.2, mark: '☀' },
   { id: 'cloudy', text: 'Cloudy', mult: 1.0, mark: '☁' },
@@ -121,11 +159,12 @@ export const SHOPS = [
   },
 ];
 
-// Level 2: pay ~60% of the build price, charge 50% more,
-// serve 25% faster, pull one extra shopper in.
+// Levels: pay ~60% of the build price per level, charge more,
+// serve faster, pull one extra shopper in per level. Max Lv 3.
+export const MAX_LEVEL = 3;
 export const UPGRADE_FEE_MULT = 0.6;
-export const UPGRADE_PRICE_MULT = 1.5;
-export const UPGRADE_SPEED_MULT = 0.75;
+export const UPGRADE_PRICE_MULT = [1, 1.5, 2];
+export const UPGRADE_SPEED_MULT = [1, 0.75, 0.6];
 export const UPGRADE_PULL_BONUS = 1;
 
 // Each member of staff at a till speeds its service by this much.
@@ -145,24 +184,30 @@ export const FOLK_NAMES = [
 ];
 export const CREW_NAMES = ['Rina', 'Dika', 'Lestari', 'Jaka', 'Maya', 'Bimo'];
 
-// The look of the place.
+// Shoppers wear their own colours, so a crowd reads as a crowd.
+export const VISITOR_COLORS = [
+  '#37474f', '#6a1b9a', '#c62828', '#1565c0', '#2e7d32',
+  '#e65100', '#00838f', '#ad1457', '#5d4037', '#4527a0',
+];
+
+// The look of the place: warm terracotta plaza, not a green grid.
 export const PALETTE = {
-  grassA: '#b8d89a',
-  grassB: '#a9cf88',
-  walkway: '#e8d9b0',
-  walkwayEdge: '#c9b078',
+  grassA: '#cfc07a',
+  grassB: '#c2b26e',
+  walkway: '#eecfa5',
+  walkwayEdge: '#c9a06a',
   road: '#8d9ba5',
-  bar: '#1c2b1f',
-  barEdge: '#3a5c40',
-  card: 'rgba(22, 34, 24, 0.94)',
-  cardEdge: '#4a7c44',
-  ink: '#f1f8e9',
-  dim: '#b9c9a8',
+  bar: '#241a12',
+  barEdge: '#6b4a2f',
+  card: 'rgba(32, 24, 16, 0.94)',
+  cardEdge: '#a97c50',
+  ink: '#fdf3e3',
+  dim: '#d8c49a',
   gold: '#ffd54f',
   alarm: '#ff7043',
   ok: '#81c784',
-  emptyFill: 'rgba(255, 255, 255, 0.16)',
-  emptyEdge: 'rgba(255, 255, 255, 0.55)',
+  emptyFill: 'rgba(255, 244, 214, 0.20)',
+  emptyEdge: 'rgba(255, 244, 214, 0.65)',
 };
 
 export function shopDef(kind) {

@@ -7,10 +7,12 @@ import {
   HIRE_FEE, DAILY_WAGE, STAFF_CAP, QUEUE_CAP, LOSE_PATIENCE_AFTER,
   STROLL_SPEED, CONSTRUCT_SECONDS, PLOT_W, PLOT_H, PLOT_GAP, PLOT_X0,
   PLOT_Y0, PLOT_COLS, PLOT_ROWS, WALK_Y, WALK_BOT, GARDEN_TOP,
-  TRENDS, SHOPS, UPGRADE_FEE_MULT, UPGRADE_PRICE_MULT,
+  TRENDS, SHOPS, PHASES, EVENTS, COMBO_BONUS, MAX_LEVEL,
+  REP_START, REP_SERVED, REP_WALKED, REP_PULL_PER_STAR,
+  UPGRADE_FEE_MULT, UPGRADE_PRICE_MULT,
   UPGRADE_SPEED_MULT, UPGRADE_PULL_BONUS, STAFF_SPEEDUP,
   PULL_PER_POINT, ARRIVAL_GAP, FOLK_NAMES, CREW_NAMES,
-  shopDef,
+  shopDef, phaseAt,
 } from './config.js';
 import { makeDice, pickWeighted, hashSnapshot } from './random.js';
 
@@ -76,6 +78,7 @@ export function createWorld(seed = 1) {
     paused: false,
     screen: 'title',
     trend: TRENDS[Math.floor(dice() * TRENDS.length)],
+    event: pickEvent(dice),
     plots,
     shops: [],
     visitors: [],
@@ -102,7 +105,40 @@ export function createWorld(seed = 1) {
 }
 
 function freshDayStats() {
-  return { income: 0, served: 0, walked: 0 };
+  return { income: 0, served: 0, walked: 0, happy: 0 };
+}
+
+// ~45% of days have no event; the rest split across the five events.
+function pickEvent(dice) {
+  if (dice() < 0.45) return EVENTS[0];
+  return EVENTS[1 + Math.floor(dice() * (EVENTS.length - 1))];
+}
+
+export function phaseOf(w) {
+  return phaseAt(w.clock);
+}
+
+// Two open shops side by side on the same row feed each other.
+export function hasCombo(w, shop) {
+  const idx = shop.plot;
+  const col = idx % PLOT_COLS;
+  for (const nb of [idx - 1, idx + 1]) {
+    if (nb < 0 || nb >= w.plots.length) continue;
+    if (Math.floor(nb / PLOT_COLS) !== Math.floor(idx / PLOT_COLS)) continue;
+    if (col === 0 && nb === idx - 1) continue;
+    if (col === PLOT_COLS - 1 && nb === idx + 1) continue;
+    const other = w.plots[nb].shop ? shopById(w, w.plots[nb].shop) : null;
+    if (other && other.open) return true;
+  }
+  return false;
+}
+
+// How strongly one open shop pulls shoppers in: its kind, its level,
+// and its reputation (4+ stars pull extra, under 3 they drift away).
+export function shopPull(w, shop) {
+  const def = shopDef(shop.kind);
+  return def.pull + (shop.level - 1) * UPGRADE_PULL_BONUS
+    + (shop.rep - REP_START) * REP_PULL_PER_STAR;
 }
 
 function addShop(w, kind, plotIdx, free) {
@@ -115,6 +151,7 @@ function addShop(w, kind, plotIdx, free) {
     plot: plotIdx,
     row: plot.row,
     level: 1,
+    rep: REP_START,
     buildLeft: free ? 0 : CONSTRUCT_SECONDS,
     open: !!free,
     serving: null,
@@ -150,20 +187,21 @@ export function openShops(w) {
 
 export function totalPull(w) {
   let pull = 0;
-  for (const s of openShops(w)) {
-    pull += shopDef(s.kind).pull + (s.level > 1 ? UPGRADE_PULL_BONUS : 0);
-  }
+  for (const s of openShops(w)) pull += shopPull(w, s);
   return pull;
 }
 
 export function shopPrice(w, shop) {
   const base = shopDef(shop.kind).price;
-  return shop.level > 1 ? Math.round(base * UPGRADE_PRICE_MULT) : base;
+  let price = Math.round(base * UPGRADE_PRICE_MULT[shop.level - 1]);
+  if (w.event && w.event.kind === shop.kind) price += w.event.bonus;
+  if (hasCombo(w, shop)) price = Math.round(price * (1 + COMBO_BONUS));
+  return price;
 }
 
 export function shopService(w, shop) {
   const base = shopDef(shop.kind).service;
-  const level = shop.level > 1 ? UPGRADE_SPEED_MULT : 1;
+  const level = UPGRADE_SPEED_MULT[shop.level - 1];
   const hands = w.crew.filter((c) => c.shopId === shop.id && c.arrived).length;
   return (base * level) / (1 + STAFF_SPEEDUP * hands);
 }
@@ -198,11 +236,11 @@ export function tryBuild(w, kind, plotIdx) {
 export function tryUpgrade(w, shopId) {
   if (w.screen !== 'play' || w.paused) return false;
   const shop = shopById(w, shopId);
-  if (!shop || !shop.open || shop.level > 1) return false;
+  if (!shop || !shop.open || shop.level >= MAX_LEVEL) return false;
   const fee = upgradeFee(shop);
   if (w.cash < fee) return false;
   w.cash -= fee;
-  shop.level = 2;
+  shop.level += 1;
   w.events.push({ type: 'upgrade', shopId });
   return true;
 }
@@ -256,16 +294,15 @@ export function restartWorld(w) {
 function arrivalGap(w) {
   const pull = totalPull(w);
   const sat = 1.25 - 0.5 * w.prevSat;
-  return (ARRIVAL_GAP / (1 + PULL_PER_POINT * pull) / w.trend.mult) * sat;
+  const phase = phaseOf(w).mult;
+  const event = w.event ? w.event.mult : 1;
+  return (ARRIVAL_GAP / (1 + PULL_PER_POINT * pull) / w.trend.mult / phase / event) * sat;
 }
 
 export function spawnVisitor(w) {
   const open = openShops(w);
   if (open.length === 0) return null;
-  const shop = pickWeighted(w.dice, open, (s) => {
-    const def = shopDef(s.kind);
-    return def.pull + (s.level > 1 ? UPGRADE_PULL_BONUS : 0);
-  });
+  const shop = pickWeighted(w.dice, open, (s) => shopPull(w, s));
   const name = FOLK_NAMES[Math.floor(w.dice() * FOLK_NAMES.length)];
   const v = {
     id: w.nextId++,
@@ -302,6 +339,17 @@ function sendHome(w, v, happy) {
   v.mode = 'exit';
   v.happy = happy;
   v.waitT = 0;
+  if (happy === false) {
+    const shop = shopById(w, v.shopId);
+    if (shop) shop.rep = Math.max(0, shop.rep - REP_WALKED);
+  }
+}
+
+// Skip to dawn: the player calls time on the day.
+export function endDay(w) {
+  if (w.screen !== 'play' || w.paused) return false;
+  w.clock = DAY_LEN;
+  return true;
 }
 
 // --- the tick -----------------------------------------------------------
@@ -392,8 +440,10 @@ export function stepWorld(w, dt) {
           w.cash += amount;
           w.today.income += amount;
           w.today.served++;
+          w.today.happy++;
           shop.served++;
           shop.income += amount;
+          shop.rep = Math.min(5, shop.rep + REP_SERVED);
           const spot = counterOf(w, shop);
           w.coins.push({ x: spot.x, y: spot.y - 14, amount, t: 0.9 });
           sendHome(w, v, true);
@@ -432,6 +482,10 @@ function dawn(w) {
   const total = w.today.served + w.today.walked;
   const sat = total > 0 ? w.today.served / total : 1;
   w.prevSat = sat;
+  const top = [...openShops(w)].sort((a, b) => b.income - a.income)[0] || null;
+  const avgRep = openShops(w).length > 0
+    ? openShops(w).reduce((sum, s) => sum + s.rep, 0) / openShops(w).length
+    : REP_START;
   w.report = {
     day: w.day,
     income: w.today.income,
@@ -440,8 +494,12 @@ function dawn(w) {
     profit,
     served: w.today.served,
     walked: w.today.walked,
+    happy: w.today.happy,
     sat,
     cash: w.cash,
+    eventText: w.event ? w.event.text : '',
+    topShop: top ? { name: top.name, income: top.income } : null,
+    avgRep: Math.round(avgRep * 10) / 10,
   };
   w.events.push({ type: 'dawn', day: w.day });
   if (w.cash < 0) {
@@ -460,6 +518,7 @@ function dawn(w) {
   w.day++;
   w.clock = 0;
   w.trend = TRENDS[Math.floor(w.dice() * TRENDS.length)];
+  w.event = pickEvent(w.dice);
   w.today = freshDayStats();
   w.spawnIn = 1.5;
   w.screen = 'report';
@@ -478,10 +537,13 @@ export function snapshotWorld(w) {
       kind: s.kind,
       plot: s.plot,
       level: s.level,
+      rep: Math.round(s.rep * 100) / 100,
       open: s.open,
       served: s.served,
       income: s.income,
     })),
+    event: w.event ? w.event.id : 'none',
+    phase: phaseOf(w).id,
     visitors: w.visitors.map((v) => ({
       name: v.name,
       x: Math.round(v.x * 10) / 10,
