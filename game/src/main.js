@@ -7,6 +7,7 @@ import { VIEW_W, VIEW_H, TICK, DAY_LEN, FINAL_DAY, TARGET_CASH, TRENDS, EVENTS, 
 import {
   createWorld, startGame, stepWorld, tryBuild, tryHire, tryUpgrade,
   continueDay, restartWorld, shopById, plotIndexAt, stateHash, shopPrice, endDay,
+  tryRestock, tryCycleTier, tryRelocate, restockFee, shopPull, shopService, ledgerTotals,
 } from './world.js';
 import { draw } from './render.js';
 import { sfx } from './audio.js';
@@ -27,7 +28,7 @@ const world = createWorld(seed);
 const input = bindInput(canvas);
 
 // What the play-test and the screenshot tool read.
-window.__sunny = { world, runManager, applyShot, stateHash };
+window.__sunny = { world, runManager, applyShot, stateHash, shopPrice, tryRestock, tryCycleTier, tryRelocate, restockFee };
 
 if (shotName) applyShot(world, shotName);
 
@@ -90,16 +91,36 @@ function handleClick(x, y) {
     endDay(w);
     return;
   }
+  const ledgerBtn = (w._ui || {}).ledgerBtn;
+  if (ledgerBtn && x >= ledgerBtn.x && x < ledgerBtn.x + ledgerBtn.w && y >= ledgerBtn.y && y < ledgerBtn.y + ledgerBtn.h) {
+    w.ledgerOpen = !w.ledgerOpen;
+    return;
+  }
   const menuHit = hitMenuRow(x, y);
   if (menuHit) {
     if (menuHit === 'hire') tryHire(w);
     else w.armed = menuHit;
     return;
   }
+  // The inspect panel's buttons: restock, tier, upgrade, move.
+  const btns = (w._ui || {}).inspectBtns || [];
+  for (const b of btns) {
+    if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) {
+      if (w.selection && w.selection.kind === 'shop') {
+        if (b.id === 'restock') tryRestock(w, w.selection.id);
+        else if (b.id === 'tier') tryCycleTier(w, w.selection.id);
+        else if (b.id === 'upgrade') tryUpgrade(w, w.selection.id);
+        else if (b.id === 'relocate') w.relocating = w.selection.id;
+      }
+      return;
+    }
+  }
   const plotIdx = plotIndexAt(w, x, y);
   if (plotIdx >= 0) {
     const plot = w.plots[plotIdx];
-    if (w.armed) {
+    if (w.relocating) {
+      tryRelocate(w, w.relocating, plotIdx);
+    } else if (w.armed) {
       tryBuild(w, w.armed, plotIdx);
     } else if (plot.shop) {
       w.selection = { kind: 'shop', id: plot.shop };
@@ -150,19 +171,32 @@ function handleKey(action) {
   switch (action) {
     case 'arm-snack': w.armed = 'snack'; break;
     case 'arm-coffee': w.armed = 'coffee'; break;
+    case 'arm-bakery': w.armed = 'bakery'; break;
     case 'arm-toy': w.armed = 'toy'; break;
+    case 'arm-book': w.armed = 'book'; break;
     case 'arm-arcade': w.armed = 'arcade'; break;
     case 'arm-cinema': w.armed = 'cinema'; break;
     case 'toggle-menu': w.menuOpen = !w.menuOpen; break;
+    case 'toggle-ledger': w.ledgerOpen = !w.ledgerOpen; break;
     case 'toggle-pause': w.paused = !w.paused; break;
     case 'speed-up': w.speed = Math.min(3, w.speed + 1); break;
     case 'speed-down': w.speed = Math.max(1, w.speed - 1); break;
     case 'upgrade':
       if (w.selection && w.selection.kind === 'shop') tryUpgrade(w, w.selection.id);
       break;
+    case 'restock':
+      if (w.selection && w.selection.kind === 'shop') tryRestock(w, w.selection.id);
+      break;
+    case 'cycle-tier':
+      if (w.selection && w.selection.kind === 'shop') tryCycleTier(w, w.selection.id);
+      break;
+    case 'arm-relocate':
+      if (w.selection && w.selection.kind === 'shop') w.relocating = w.selection.id;
+      break;
     case 'cancel':
       w.armed = null;
       w.selection = null;
+      w.relocating = null;
       break;
     default:
       break;
@@ -188,7 +222,7 @@ frame.last = 0;
 frame.acc = 0;
 
 // --- self-test (?selftest=1) --------------------------------------------
-// Seventeen checks that run the sim headless and print PASS/FAIL lines
+// Twenty-six checks that run the sim headless and print PASS/FAIL lines
 // into the page and the console. No canvas, no waiting: ten game
 // days step through in a blink.
 
@@ -254,8 +288,8 @@ const TESTS = [
     }
     if (!before || !w.report) return false;
     const r = w.report;
-    return r.cash === before.cash + (r.income - before.income) - r.upkeep - r.wages
-      && r.profit === r.income - r.upkeep - r.wages;
+    return r.cash === before.cash + (r.income - before.income) - r.upkeep - r.wages - r.rent
+      && r.profit === r.income - r.upkeep - r.wages - r.rent - r.restock;
   }],
   ['trend valid', () => {
     const w = createWorld(7);
@@ -364,6 +398,80 @@ const TESTS = [
     if (!endDay(w)) return false;
     stepFor(w, 0.5);
     return w.screen === 'report' && !!w.report;
+  }],
+  ['stock depletes and blocks sales', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const shop = w.shops[0];
+    shop.stock = 0;
+    stepFor(w, 20);
+    return shop.income === 0 && w.today.walked >= 1 && w.today.served === 0;
+  }],
+  ['restock costs and refills', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const shop = w.shops[0];
+    shop.stock = 2;
+    if (restockFee(shop) !== 112) return false;
+    if (!tryRestock(w, shop.id)) return false;
+    return shop.stock === 30 && w.cash === 1000 - 112 && w.today.restock === 112;
+  }],
+  ['tier changes price and pull', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const shop = w.shops[0];
+    if (shopPrice(w, shop) !== 10) return false;
+    if (tryCycleTier(w, shop.id) !== 'premium') return false;
+    if (shopPrice(w, shop) !== 14) return false;
+    const premiumPull = shopPull(w, shop);
+    if (tryCycleTier(w, shop.id) !== 'budget') return false;
+    return shopPrice(w, shop) === 8 && shopPull(w, shop) > premiumPull;
+  }],
+  ['morale slows a tired till', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const shop = w.shops[0];
+    const fresh = (() => { w.crew[0].morale = 100; return shopService(w, shop); })();
+    const mid = (() => { w.crew[0].morale = 80; return shopService(w, shop); })();
+    const tired = (() => { w.crew[0].morale = 40; return shopService(w, shop); })();
+    return fresh < mid && mid < tired;
+  }],
+  ['relocate moves shop for a fee', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const shop = w.shops[0];
+    if (!tryRelocate(w, shop.id, 5)) return false;
+    return w.cash === 925 && shop.plot === 5 && shop.row === 0
+      && w.plots[0].shop === null && w.plots[5].shop === shop.id;
+  }],
+  ['report has rent, restock and month lines', () => {
+    const w = createWorld(1);
+    startGame(w);
+    stepUntil(w, (o) => o.screen === 'report', 60);
+    const r = w.report;
+    return !!r && r.rent > 0 && typeof r.restock === 'number' && !!r.month
+      && r.month.income === r.income
+      && r.profit === r.income - r.upkeep - r.wages - r.rent - r.restock
+      && Array.isArray(r.perShop) && r.perShop.length >= 1;
+  }],
+  ['weather shifts demand', () => {
+    const w = createWorld(1);
+    startGame(w);
+    const shop = w.shops[0];
+    w.trend = TRENDS.find((t) => t.id === 'sunny');
+    const sunnyPull = shopPull(w, shop);
+    w.trend = TRENDS.find((t) => t.id === 'rainy');
+    const rainyPull = shopPull(w, shop);
+    return Math.abs(sunnyPull - 1.25) < 0.01 && Math.abs(rainyPull - 0.8) < 0.01 && sunnyPull > rainyPull;
+  }],
+  ['ledger totals balance', () => {
+    const w = createWorld(1);
+    startGame(w);
+    stepFor(w, 30);
+    const t = ledgerTotals(w);
+    const sumShopIncome = t.perShop.reduce((s, o) => s + o.income, 0);
+    return t.income === w.today.income && sumShopIncome === w.today.income
+      && t.net === t.income - t.restock && t.dawnCosts === t.rent + t.upkeep + t.wages;
   }],
 ];
 

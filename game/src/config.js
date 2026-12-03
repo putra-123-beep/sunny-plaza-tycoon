@@ -18,6 +18,19 @@ export const HIRE_FEE = 50;
 export const DAILY_WAGE = 25;
 export const STAFF_CAP = 6;
 
+// Moving a shop to another plot costs $75 and keeps its level,
+// reputation and stock — but the till is closed while it moves.
+export const RELOCATE_FEE = 75;
+
+// Staff morale: starts at 80, drifts with the day's service.
+// A happy till serves fast; a tired one drags. Each hand at a
+// till speeds it by STAFF_SPEEDUP scaled by that hand's morale.
+export const MORALE_START = 80;
+export const MORALE_MIN = 35;
+export const MORALE_MAX = 100;
+export const MORALE_PER_SERVED = 0.4;
+export const MORALE_PER_WALKED = 2;
+
 // Queues and patience.
 export const QUEUE_CAP = 3;
 export const LOSE_PATIENCE_AFTER = 14;
@@ -39,11 +52,20 @@ export const WALK_TOP = 162;
 export const WALK_BOT = 230;
 export const GARDEN_TOP = 350;
 
+// Price tiers: what a shop charges, and how the crowd reacts.
+// Budget is cheap and busy, Premium charges more to fewer shoppers.
+export const TIERS = {
+  budget: { label: 'BUDGET', mult: 0.8, demand: 1.3 },
+  standard: { label: 'STANDARD', mult: 1, demand: 1 },
+  premium: { label: 'PREMIUM', mult: 1.4, demand: 0.7 },
+};
+export const TIER_ORDER = ['budget', 'standard', 'premium'];
+
 // The build menu lives in the right-hand strip.
 export const PANEL_X = 980;
 export const PANEL_W = 300;
-export const PANEL_ROW_H = 44;
-export const PANEL_ROW_GAP = 4;
+export const PANEL_ROW_H = 38;
+export const PANEL_ROW_GAP = 2;
 export const PANEL_ROWS_TOP = 76;
 
 // One day runs Morning → Afternoon → Evening → Night; each phase
@@ -74,9 +96,9 @@ export const EVENTS = [
   { id: 'snack-rush', text: 'Snack Rush! Snack Stand +$4/visitor', short: 'Snack Rush!', mult: 1, kind: 'snack', bonus: 4 },
 ];
 
-// Two open shops side by side feed each other: +10% on what a
+// Two open shops side by side feed each other: +15% on what a
 // shopper pays at either of them. The tag shows on the shop.
-export const COMBO_BONUS = 0.1;
+export const COMBO_BONUS = 0.15;
 
 // Reputation: every shop starts at 3 stars. A served shopper adds
 // a little, a walked-away shopper costs a lot; 4+ stars pull extra
@@ -86,15 +108,22 @@ export const REP_SERVED = 0.03;
 export const REP_WALKED = 0.2;
 export const REP_PULL_PER_STAR = 0.25;
 export const TRENDS = [
-  { id: 'sunny', text: 'Sunny day', mult: 1.2, mark: '☀' },
-  { id: 'cloudy', text: 'Cloudy', mult: 1.0, mark: '☁' },
-  { id: 'rainy', text: 'Rainy', mult: 0.7, mark: '☂' },
-  { id: 'festival', text: 'Street festival', mult: 1.5, mark: '🎉' },
-  { id: 'sale', text: 'Sale day', mult: 1.3, mark: '🏷' },
+  { id: 'sunny', text: 'Sunny day', mult: 1.2, mark: '☀', mults: { snack: 1.25, coffee: 1.1, bakery: 1.1, toy: 1, book: 0.9, arcade: 0.9, cinema: 0.8 } },
+  { id: 'cloudy', text: 'Cloudy', mult: 1.0, mark: '☁', mults: {} },
+  { id: 'rainy', text: 'Rainy', mult: 0.7, mark: '☂', mults: { snack: 0.8, coffee: 1.3, bakery: 1, toy: 1.1, book: 1.2, arcade: 1.2, cinema: 1.4 } },
+  { id: 'festival', text: 'Street festival', mult: 1.5, mark: '🎉', mults: { snack: 1.2, coffee: 1.2, bakery: 1.2, toy: 1.2, book: 1.1, arcade: 1.2, cinema: 1.1 } },
+  { id: 'sale', text: 'Sale day', mult: 1.3, mark: '🏷', mults: { snack: 1.2, coffee: 1, bakery: 1.1, toy: 1.4, book: 1.3, arcade: 1.1, cinema: 1 } },
 ];
 
-// The five shops. cost = build price, price = what one shopper pays,
+// Weather demand for one kind of shop: 1 when the day is neutral.
+export function weatherMult(trend, kind) {
+  return (trend && trend.mults && trend.mults[kind]) || 1;
+}
+
+// The seven shops. cost = build price, price = what one shopper pays,
 // service = seconds at the till, upkeep = paid every dawn,
+// rent = paid every dawn, stockMax = units on the shelf,
+// restock = what one unit costs to buy back in,
 // pull = how strongly the shop draws shoppers in.
 export const SHOPS = [
   {
@@ -104,6 +133,9 @@ export const SHOPS = [
     price: 10,
     service: 3.0,
     upkeep: 5,
+    rent: 5,
+    stockMax: 30,
+    restock: 4,
     pull: 1,
     color: '#f9a825',
     blurb: 'Cheap eats',
@@ -116,10 +148,28 @@ export const SHOPS = [
     price: 17,
     service: 4.0,
     upkeep: 10,
+    rent: 8,
+    stockMax: 25,
+    restock: 6,
     pull: 2,
     color: '#8d6e63',
     blurb: 'Hot drinks',
     hotkey: '2',
+  },
+  {
+    kind: 'bakery',
+    name: 'Bakery',
+    cost: 350,
+    price: 14,
+    service: 4.0,
+    upkeep: 12,
+    rent: 9,
+    stockMax: 28,
+    restock: 5,
+    pull: 2,
+    color: '#d84315',
+    blurb: 'Fresh bread',
+    hotkey: '3',
   },
   {
     kind: 'toy',
@@ -128,10 +178,28 @@ export const SHOPS = [
     price: 30,
     service: 6.0,
     upkeep: 15,
+    rent: 12,
+    stockMax: 20,
+    restock: 11,
     pull: 3,
     color: '#ef5350',
     blurb: 'Toys & gifts',
-    hotkey: '3',
+    hotkey: '4',
+  },
+  {
+    kind: 'book',
+    name: 'Bookshop',
+    cost: 550,
+    price: 26,
+    service: 5.0,
+    upkeep: 18,
+    rent: 11,
+    stockMax: 18,
+    restock: 9,
+    pull: 3,
+    color: '#5e35b1',
+    blurb: 'Books & comics',
+    hotkey: '5',
   },
   {
     kind: 'arcade',
@@ -140,10 +208,13 @@ export const SHOPS = [
     price: 22,
     service: 5.0,
     upkeep: 20,
+    rent: 14,
+    stockMax: 40,
+    restock: 8,
     pull: 3,
     color: '#7e57c2',
     blurb: 'Games & fun',
-    hotkey: '4',
+    hotkey: '6',
   },
   {
     kind: 'cinema',
@@ -152,10 +223,13 @@ export const SHOPS = [
     price: 38,
     service: 8.0,
     upkeep: 30,
+    rent: 18,
+    stockMax: 24,
+    restock: 13,
     pull: 4,
     color: '#26a69a',
     blurb: 'Movies nightly',
-    hotkey: '5',
+    hotkey: '7',
   },
 ];
 

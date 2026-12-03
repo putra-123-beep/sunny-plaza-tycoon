@@ -12,7 +12,9 @@ import {
   UPGRADE_FEE_MULT, UPGRADE_PRICE_MULT,
   UPGRADE_SPEED_MULT, UPGRADE_PULL_BONUS, STAFF_SPEEDUP,
   PULL_PER_POINT, ARRIVAL_GAP, FOLK_NAMES, CREW_NAMES,
-  shopDef, phaseAt,
+  TIERS, TIER_ORDER, RELOCATE_FEE,
+  MORALE_START, MORALE_MIN, MORALE_MAX, MORALE_PER_SERVED, MORALE_PER_WALKED,
+  shopDef, phaseAt, weatherMult,
 } from './config.js';
 import { makeDice, pickWeighted, hashSnapshot } from './random.js';
 
@@ -86,10 +88,13 @@ export function createWorld(seed = 1) {
     spawnIn: 2.5,
     nextId: 1,
     today: freshDayStats(),
+    month: freshMonth(),
     prevSat: 1,
     report: null,
     result: null,
     armed: null,
+    relocating: null,
+    ledgerOpen: false,
     menuOpen: true,
     selection: null,
     coins: [],
@@ -105,7 +110,40 @@ export function createWorld(seed = 1) {
 }
 
 function freshDayStats() {
-  return { income: 0, served: 0, walked: 0, happy: 0 };
+  return { income: 0, served: 0, walked: 0, happy: 0, restock: 0, tooSlow: 0 };
+}
+
+function freshMonth() {
+  return { income: 0, rent: 0, upkeep: 0, wages: 0, restock: 0, profit: 0, served: 0, walked: 0 };
+}
+
+// The live ledger: today's books, the same numbers the dawn report
+// will print, so the player can see the month coming before it lands.
+export function ledgerTotals(w) {
+  const shops = openShops(w);
+  const rent = shops.reduce((s, o) => s + shopDef(o.kind).rent, 0);
+  const upkeep = shops.reduce((s, o) => s + shopDef(o.kind).upkeep, 0);
+  const wages = DAILY_WAGE * w.crew.length;
+  return {
+    income: w.today.income,
+    rent,
+    upkeep,
+    wages,
+    restock: w.today.restock,
+    net: w.today.income - w.today.restock,
+    dawnCosts: rent + upkeep + wages,
+    perShop: shops.map((s) => ({
+      id: s.id,
+      name: s.name,
+      income: s.todayIncome,
+      upkeep: shopDef(s.kind).upkeep,
+      rent: shopDef(s.kind).rent,
+      stock: s.stock,
+      stockMax: s.stockMax,
+      tier: s.tier,
+      rep: s.rep,
+    })),
+  };
 }
 
 // ~45% of days have no event; the rest split across the five events.
@@ -134,11 +172,14 @@ export function hasCombo(w, shop) {
 }
 
 // How strongly one open shop pulls shoppers in: its kind, its level,
-// and its reputation (4+ stars pull extra, under 3 they drift away).
+// its price tier, today's weather for its kind, and its reputation
+// (4+ stars pull extra, under 3 they drift away).
 export function shopPull(w, shop) {
   const def = shopDef(shop.kind);
-  return def.pull + (shop.level - 1) * UPGRADE_PULL_BONUS
-    + (shop.rep - REP_START) * REP_PULL_PER_STAR;
+  return (def.pull + (shop.level - 1) * UPGRADE_PULL_BONUS
+    + (shop.rep - REP_START) * REP_PULL_PER_STAR)
+    * TIERS[shop.tier].demand
+    * weatherMult(w.trend, shop.kind);
 }
 
 function addShop(w, kind, plotIdx, free) {
@@ -152,12 +193,18 @@ function addShop(w, kind, plotIdx, free) {
     row: plot.row,
     level: 1,
     rep: REP_START,
+    tier: 'standard',
+    stock: def.stockMax,
+    stockMax: def.stockMax,
     buildLeft: free ? 0 : CONSTRUCT_SECONDS,
     open: !!free,
     serving: null,
     serveLeft: 0,
     served: 0,
     income: 0,
+    todayIncome: 0,
+    todayServed: 0,
+    todayWalked: 0,
   };
   plot.shop = shop.id;
   w.shops.push(shop);
@@ -172,6 +219,7 @@ function addCrew(w, name, shopId, placed) {
     y: placed ? counterOf(w, shopById(w, shopId)).y : WALK_Y,
     shopId,
     arrived: !!placed,
+    morale: MORALE_START,
   };
   w.crew.push(member);
   return member;
@@ -193,7 +241,7 @@ export function totalPull(w) {
 
 export function shopPrice(w, shop) {
   const base = shopDef(shop.kind).price;
-  let price = Math.round(base * UPGRADE_PRICE_MULT[shop.level - 1]);
+  let price = Math.round(base * UPGRADE_PRICE_MULT[shop.level - 1] * TIERS[shop.tier].mult);
   if (w.event && w.event.kind === shop.kind) price += w.event.bonus;
   if (hasCombo(w, shop)) price = Math.round(price * (1 + COMBO_BONUS));
   return price;
@@ -202,12 +250,63 @@ export function shopPrice(w, shop) {
 export function shopService(w, shop) {
   const base = shopDef(shop.kind).service;
   const level = UPGRADE_SPEED_MULT[shop.level - 1];
-  const hands = w.crew.filter((c) => c.shopId === shop.id && c.arrived).length;
+  // Each hand speeds the till, but only as far as its morale allows:
+  // a tired hand at 40 morale is worth half a fresh one.
+  let hands = 0;
+  for (const c of w.crew) {
+    if (c.shopId === shop.id && c.arrived) hands += c.morale / 100;
+  }
   return (base * level) / (1 + STAFF_SPEEDUP * hands);
 }
 
 export function upgradeFee(shop) {
   return Math.round(shopDef(shop.kind).cost * UPGRADE_FEE_MULT);
+}
+
+// Restock: buy the shelf back to full, one price per missing unit.
+export function restockFee(shop) {
+  return (shop.stockMax - shop.stock) * shopDef(shop.kind).restock;
+}
+
+export function tryRestock(w, shopId) {
+  if (w.screen !== 'play' || w.paused) return false;
+  const shop = shopById(w, shopId);
+  if (!shop || !shop.open) return false;
+  const fee = restockFee(shop);
+  if (fee <= 0 || w.cash < fee) return false;
+  w.cash -= fee;
+  w.today.restock += fee;
+  shop.stock = shop.stockMax;
+  w.events.push({ type: 'restock', shopId });
+  return true;
+}
+
+// Price tier: Budget → Standard → Premium, around and around.
+export function tryCycleTier(w, shopId) {
+  if (w.screen !== 'play' || w.paused) return null;
+  const shop = shopById(w, shopId);
+  if (!shop || !shop.open) return null;
+  const i = TIER_ORDER.indexOf(shop.tier);
+  shop.tier = TIER_ORDER[(i + 1) % TIER_ORDER.length];
+  w.events.push({ type: 'tier', shopId });
+  return shop.tier;
+}
+
+// Relocate: pick the shop up and put it on an empty plot, $75.
+export function tryRelocate(w, shopId, plotIdx) {
+  if (w.screen !== 'play' || w.paused) return false;
+  const shop = shopById(w, shopId);
+  const plot = w.plots[plotIdx];
+  if (!shop || !plot || plot.shop !== null) return false;
+  if (w.cash < RELOCATE_FEE) return false;
+  w.cash -= RELOCATE_FEE;
+  w.plots[shop.plot].shop = null;
+  shop.plot = plotIdx;
+  shop.row = plot.row;
+  plot.shop = shop.id;
+  w.relocating = null;
+  w.events.push({ type: 'relocate', shopId });
+  return true;
 }
 
 // --- player actions -----------------------------------------------------
@@ -315,6 +414,8 @@ export function spawnVisitor(w) {
     arrivedAt: w.clock + w.day * 1000 + w.nextId,
     pay: shopPrice(w, shop),
     happy: null,
+    mood: 100,
+    warned: false,
   };
   w.visitors.push(v);
   return v;
@@ -341,7 +442,10 @@ function sendHome(w, v, happy) {
   v.waitT = 0;
   if (happy === false) {
     const shop = shopById(w, v.shopId);
-    if (shop) shop.rep = Math.max(0, shop.rep - REP_WALKED);
+    if (shop) {
+      shop.rep = Math.max(0, shop.rep - REP_WALKED);
+      shop.todayWalked++;
+    }
   }
 }
 
@@ -402,6 +506,13 @@ export function stepWorld(w, dt) {
         sendHome(w, v, false);
         continue;
       }
+      if (shop.stock <= 0) {
+        // Nothing on the shelf: they turn around at the door, annoyed.
+        w.today.walked++;
+        sendHome(w, v, false);
+        w.events.push({ type: 'angry', visitorId: v.id });
+        continue;
+      }
       const queue = queueOf(w, shop.id);
       const spot = queueSpotOf(w, shop, queue.length);
       if (stepToward(v, spot.x, spot.y, gdt)) {
@@ -417,7 +528,19 @@ export function stepWorld(w, dt) {
       }
     } else if (v.mode === 'queue') {
       v.waitT += gdt;
-      if (v.waitT > LOSE_PATIENCE_AFTER) {
+      v.mood = Math.max(0, 100 - v.waitT * 6);
+      if (v.waitT > 10 && !v.warned) {
+        v.warned = true;
+        w.today.tooSlow++;
+        w.events.push({ type: 'tooslow', visitorId: v.id });
+      }
+      const shop = shopById(w, v.shopId);
+      if (shop && shop.stock <= 0) {
+        // The shelf emptied while they waited: off they go.
+        w.today.walked++;
+        sendHome(w, v, false);
+        w.events.push({ type: 'angry', visitorId: v.id });
+      } else if (v.waitT > LOSE_PATIENCE_AFTER) {
         w.today.walked++;
         sendHome(w, v, false);
         w.events.push({ type: 'angry', visitorId: v.id });
@@ -435,25 +558,33 @@ export function stepWorld(w, dt) {
       const v = w.visitors.find((o) => o.id === shop.serving);
       shop.serveLeft -= gdt;
       if (!v || shop.serveLeft <= 0) {
-        if (v) {
+        if (v && shop.stock > 0) {
           const amount = shopPrice(w, shop);
           w.cash += amount;
           w.today.income += amount;
           w.today.served++;
           w.today.happy++;
           shop.served++;
+          shop.todayServed++;
           shop.income += amount;
+          shop.todayIncome += amount;
+          shop.stock -= 1;
           shop.rep = Math.min(5, shop.rep + REP_SERVED);
           const spot = counterOf(w, shop);
           w.coins.push({ x: spot.x, y: spot.y - 14, amount, t: 0.9 });
           sendHome(w, v, true);
           w.events.push({ type: 'pay', visitorId: v.id, amount });
+        } else if (v) {
+          // The shelf emptied mid-service: they leave empty-handed.
+          w.today.walked++;
+          sendHome(w, v, false);
+          w.events.push({ type: 'angry', visitorId: v.id });
         }
         shop.serving = null;
         shop.serveLeft = 0;
       }
     }
-    if (!shop.serving) {
+    if (!shop.serving && shop.stock > 0) {
       const queue = queueOf(w, shop.id);
       if (queue.length > 0) {
         const next = queue[0];
@@ -475,31 +606,56 @@ export function stepWorld(w, dt) {
 }
 
 function dawn(w) {
-  const upkeep = openShops(w).reduce((sum, s) => sum + shopDef(s.kind).upkeep, 0);
+  const shops = openShops(w);
+  const upkeep = shops.reduce((sum, s) => sum + shopDef(s.kind).upkeep, 0);
+  const rent = shops.reduce((sum, s) => sum + shopDef(s.kind).rent, 0);
   const wages = DAILY_WAGE * w.crew.length;
-  const profit = w.today.income - upkeep - wages;
-  w.cash -= upkeep + wages;
+  const restock = w.today.restock;
+  const profit = w.today.income - upkeep - wages - rent - restock;
+  w.cash -= upkeep + wages + rent;
   const total = w.today.served + w.today.walked;
   const sat = total > 0 ? w.today.served / total : 1;
   w.prevSat = sat;
-  const top = [...openShops(w)].sort((a, b) => b.income - a.income)[0] || null;
-  const avgRep = openShops(w).length > 0
-    ? openShops(w).reduce((sum, s) => sum + s.rep, 0) / openShops(w).length
+  const top = [...shops].sort((a, b) => b.income - a.income)[0] || null;
+  const avgRep = shops.length > 0
+    ? shops.reduce((sum, s) => sum + s.rep, 0) / shops.length
     : REP_START;
+  // Staff morale drifts with the day they just worked: served
+  // shoppers lift a till's crew, walk-aways wear them down.
+  for (const member of w.crew) {
+    const shop = shopById(w, member.shopId);
+    if (!shop) continue;
+    member.morale = Math.max(MORALE_MIN, Math.min(MORALE_MAX,
+      member.morale + shop.todayServed * MORALE_PER_SERVED - shop.todayWalked * MORALE_PER_WALKED));
+  }
+  const month = w.month;
+  month.income += w.today.income;
+  month.rent += rent;
+  month.upkeep += upkeep;
+  month.wages += wages;
+  month.restock += restock;
+  month.profit += profit;
+  month.served += w.today.served;
+  month.walked += w.today.walked;
   w.report = {
     day: w.day,
     income: w.today.income,
     upkeep,
     wages,
+    rent,
+    restock,
     profit,
     served: w.today.served,
     walked: w.today.walked,
     happy: w.today.happy,
+    tooSlow: w.today.tooSlow,
     sat,
     cash: w.cash,
     eventText: w.event ? w.event.text : '',
     topShop: top ? { name: top.name, income: top.income } : null,
     avgRep: Math.round(avgRep * 10) / 10,
+    perShop: shops.map((s) => ({ name: s.name, income: s.todayIncome, stock: s.stock, stockMax: s.stockMax })),
+    month: { ...month },
   };
   w.events.push({ type: 'dawn', day: w.day });
   if (w.cash < 0) {
@@ -520,6 +676,11 @@ function dawn(w) {
   w.trend = TRENDS[Math.floor(w.dice() * TRENDS.length)];
   w.event = pickEvent(w.dice);
   w.today = freshDayStats();
+  for (const s of w.shops) {
+    s.todayIncome = 0;
+    s.todayServed = 0;
+    s.todayWalked = 0;
+  }
   w.spawnIn = 1.5;
   w.screen = 'report';
 }
@@ -538,6 +699,8 @@ export function snapshotWorld(w) {
       plot: s.plot,
       level: s.level,
       rep: Math.round(s.rep * 100) / 100,
+      tier: s.tier,
+      stock: s.stock,
       open: s.open,
       served: s.served,
       income: s.income,
@@ -556,6 +719,7 @@ export function snapshotWorld(w) {
       x: Math.round(c.x),
       y: Math.round(c.y),
       shop: c.shopId,
+      morale: Math.round(c.morale),
     })),
     today: w.today,
   };
