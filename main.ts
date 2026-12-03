@@ -51,6 +51,41 @@ try {
   process.exitCode = 1;
 }
 
+// ---- Sunny Plaza hand-in summary: count what the judge receives, so a broken copy is loud, not silent ----
+
+/**
+ * Every plain file under `dir`, counted the way the hand-in counts them: directories
+ * walked depth-first, links and special files skipped, sizes summed.
+ */
+function plazaHandInFiles(dir: string): { files: number; bytes: number } {
+  let files = 0;
+  let bytes = 0;
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) stack.push(path);
+      else if (entry.isFile()) {
+        files++;
+        bytes += lstatSync(path).size;
+      }
+    }
+  }
+  return { files, bytes };
+}
+
+const plazaGame = plazaHandInFiles(join(out, 'game'));
+const plazaDossierBytes = lstatSync(join(out, 'dossier.json')).size;
+console.log(
+  `Sunny Plaza handed in: ${plazaGame.files} game files (${plazaGame.bytes.toLocaleString('en-US')} bytes), ` +
+    `dossier.json ${plazaDossierBytes.toLocaleString('en-US')} bytes`,
+);
+if (!existsSync(join(out, 'game', 'index.html'))) {
+  console.error('Sunny Plaza: game/index.html is missing from the hand-in, the judge would have nothing to open');
+  process.exitCode = 1;
+}
+
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
 
 /**
